@@ -257,9 +257,10 @@ impl Log for USBLogger {
                 return;
             }
             let lost = critical_section::with(|cs| LOST_LINES.borrow(cs).replace(0));
+            // At the level of the line that follows: it has passed the filter.
             if lost > 0
                 && !queue_line(
-                    Level::Warn,
+                    record.level(),
                     module_path!(),
                     format_args!("{} lines lost", lost),
                 )
