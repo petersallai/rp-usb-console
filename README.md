@@ -22,9 +22,10 @@ All command must be ended with /r or /n or both.
 
 ## Features
 
-- **Zero-heap logging**: Fixed-size 255-byte log message buffers with no dynamic allocation
+- **Zero-heap logging**: Fixed-size 384-byte log message buffers with no dynamic allocation
 - **USB CDC ACM interface**: Standard USB serial communication
-- **Non-blocking operation**: Log messages are dropped if the channel is full to maintain real-time behavior
+- **Non-blocking operation**: Log messages are dropped if the channel is full to maintain real-time behavior; the next line that gets through is preceded by one that says how many were lost
+- **Log prefix**: `set_log_prefix()` puts a short text in front of the text of every following line, for example to tell several devices apart
 - **Packet fragmentation**: Large messages are split into 64-byte USB packets for reliable transmission
 - **Bidirectional communication**: Both logging output and line-buffered command input over USB
 - **Configurable command sink**: Forward commands to your own channel or disable forwarding entirely
@@ -111,12 +112,22 @@ pub fn start(
 - `usb_peripheral`: RP2040 USB peripheral
 - `command_sender`: Optional channel sender for receiving line-buffered USB commands (`None` disables forwarding)
 
+### `set_log_prefix()`
+
+Writes `[LEVEL] module: <prefix>text` from the call on. Without a call there is no prefix. At most 16 bytes; the rest is cut off.
+
+```rust
+pub fn set_log_prefix(prefix: core::fmt::Arguments<'_>)
+
+set_log_prefix(format_args!("[{}] ", device_id));
+```
+
 ### `LogMessage`
 
 Fixed-size message buffer with USB packet fragmentation support.
 
-- **Size**: 255 bytes maximum
-- **Truncation**: Messages exceeding capacity are truncated with ellipsis
+- **Size**: 384 bytes maximum, line end included
+- **Truncation**: Messages exceeding capacity are truncated with ellipsis and keep their line end
 - **Fragmentation**: Automatically split into 64-byte USB packets
 
 ## Implementation Details
@@ -124,8 +135,8 @@ Fixed-size message buffer with USB packet fragmentation support.
 ### Memory Management
 
 - **No heap allocation**: All buffers are statically allocated
-- **Fixed message size**: 255 bytes per log message
-- **Channel capacity**: 4 pending log messages maximum
+- **Fixed message size**: 384 bytes per log message
+- **Channel capacity**: 10 pending log messages maximum
 
 ### USB Protocol
 
@@ -141,14 +152,13 @@ Fixed-size message buffer with USB packet fragmentation support.
 
 ## Limitations
 
-- Messages longer than 255 bytes are truncated
-- Full log channels result in dropped messages
+- Messages longer than 384 bytes are truncated
+- Full log channels result in dropped messages; their number is logged
 - Currently uses CRLF line endings
 - No built-in timestamp support
 
 ## Future Improvements
 
-- Backpressure metrics (dropped message counter)
 - Configurable line ending options (CRLF/LF)
 - Optional timestamp formatting
 - Extended formatting features

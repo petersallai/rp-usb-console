@@ -54,7 +54,7 @@
 //! # Features
 //!
 //! - **Zero-heap operation**: All buffers are fixed-size and statically allocated
-//! - **Non-blocking logging**: Messages are dropped rather than blocking when channels are full
+//! - **Non-blocking logging**: Messages are dropped and counted rather than blocking when channels are full
 //! - **USB CDC ACM**: Standard USB serial interface compatible with most terminal programs
 //! - **Packet fragmentation**: Large messages are automatically split for reliable transmission
 //! - **Bidirectional**: Both log output and line-buffered command input over the same USB connection
@@ -69,9 +69,9 @@
 //! - **Reliability**: Fragmented transmission reduces host-side latency issues
 //! - **Safety**: Single-core assumptions with proper synchronization primitives
 
-use core::cell::{RefCell, UnsafeCell};
+use core::cell::{Cell, RefCell, UnsafeCell};
 use core::cmp::min;
-use core::fmt::{Result as FmtResult, Write};
+use core::fmt::Write;
 use critical_section::Mutex as CsMutex;
 use embassy_executor::Spawner;
 use embassy_rp::peripherals::USB;
@@ -84,12 +84,14 @@ use embassy_usb::{Builder, UsbDevice};
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use rp2040_hal::rom_data::reset_to_usb_boot;
 
+mod line;
+use line::{has_room, LogPrefix};
+pub use line::{LogMessage, LOG_PREFIX_CAPACITY};
+
 bind_interrupts!(struct Irqs {
     USBCTRL_IRQ => InterruptHandler<USB>;
 });
 
-/// Size of each USB packet fragment.
-const PACKET_SIZE: usize = 64;
 const MODULE_FILTER_CAPACITY: usize = 255;
 /// Size (in bytes) of the receive buffer used to accumulate incoming USB command data before processing.
 ///
@@ -125,84 +127,12 @@ impl LogModuleSettings {
     }
 }
 
-/// Fixed-size (255 byte) log/command message buffer with USB packet fragmentation support.
-///
-/// This struct provides a fixed-size buffer for log messages that can be efficiently
-/// transmitted over USB by fragmenting into smaller packets. Messages longer than the
-/// buffer capacity are automatically truncated with an ellipsis indicator.
-///
-/// ```
-pub struct LogMessage {
-    len: usize,
-    buf: [u8; 255],
-}
-
-impl LogMessage {
-    /// Create an empty message buffer.
-    pub fn new() -> Self {
-        Self {
-            len: 0,
-            buf: [0; 255],
-        }
-    }
-
-    /// Append a string (UTF-8 bytes) truncating if capacity exceeded.
-    ///
-    /// If the message would exceed the 255-byte capacity, it is truncated
-    /// and the last three bytes are replaced with dots to indicate truncation.
-    fn push_str(&mut self, s: &str) {
-        for &b in s.as_bytes() {
-            if self.len >= self.buf.len() {
-                self.buf[self.len - 1] = b'.'; // Indicate truncation with ellipsis
-                self.buf[self.len - 2] = b'.';
-                self.buf[self.len - 3] = b'.';
-                break;
-            }
-            self.buf[self.len] = b;
-            self.len += 1;
-        }
-    }
-
-    /// Number of 64-byte USB packets required to send this message.
-    ///
-    /// Returns the minimum number of USB packets needed to transmit the
-    /// entire message content.
-    pub fn packet_count(&self) -> usize {
-        self.len / PACKET_SIZE + if self.len % PACKET_SIZE == 0 { 0 } else { 1 }
-    }
-
-    /// Slice for a specific packet index (0-based) containing that chunk.
-    ///
-    /// Returns the bytes for the specified packet index. The last packet
-    /// may be shorter than `PACKET_SIZE` if the message doesn't divide evenly.
-    ///
-    pub fn as_packet_bytes(&self, packet_index: usize) -> &[u8] {
-        let start = core::cmp::min(packet_index * PACKET_SIZE, self.len);
-        let end = core::cmp::min(start + PACKET_SIZE, self.len);
-        &self.buf[start..end]
-    }
-}
-
-impl Write for LogMessage {
-    fn write_str(&mut self, s: &str) -> FmtResult {
-        self.push_str(s);
-        Ok(())
-    }
-}
-
 /// Channel type for sending log messages from the application to the USB sender task.
 ///
-/// Each `LogMessage` contains a 255-byte buffer, so the total memory usage of this channel is
-/// approximately `CAPACITY × 255` bytes plus channel bookkeeping. A capacity of 32 was chosen
-/// as a balance between buffering bursty logs and conserving RAM on RP2040-class MCUs with
-/// limited memory.
-///
-/// Earlier revisions of this module experimented with higher capacities (for example, 100
-/// messages), but this significantly increased static RAM usage without a proportional benefit
-/// on typical RP2040 workloads. The current capacity of 32 is therefore an intentional
-/// compromise. Increase this value only if profiling shows frequent log drops and your
-/// application can afford the additional static RAM usage; conversely, you may reduce it further
-/// on extremely memory-constrained systems at the cost of more aggressive log dropping.
+/// Each `LogMessage` contains a 384-byte buffer, so the total memory usage of this channel is
+/// approximately `CAPACITY × 384` bytes plus channel bookkeeping: a balance between buffering
+/// bursty logs and conserving RAM on RP2040-class MCUs. Lines that find it full are counted
+/// ([`LOST_LINES`]).
 type LogChannel = Channel<CriticalSectionRawMutex, LogMessage, 10>;
 static LOG_CHANNEL: LogChannel = Channel::new();
 
@@ -222,6 +152,45 @@ fn set_log_settings(settings: Option<LogModuleSettings>) {
     critical_section::with(|cs| {
         *LOG_SETTINGS.borrow(cs).borrow_mut() = settings;
     });
+}
+
+/// Written in front of the text of every line; empty until set.
+static LOG_PREFIX: CsMutex<Cell<LogPrefix>> = CsMutex::new(Cell::new(LogPrefix::new()));
+
+/// Lines that found the channel full since the last line that got through.
+static LOST_LINES: CsMutex<Cell<u32>> = CsMutex::new(Cell::new(0));
+
+/// Puts `prefix` in front of the text of every following line:
+/// `[LEVEL] module: <prefix>text`, for example to tell several devices apart.
+/// At most [`LOG_PREFIX_CAPACITY`] bytes; the rest is cut off.
+///
+/// ```rust,ignore
+/// rp_usb_console::set_log_prefix(format_args!("[{}] ", device_id));
+/// ```
+pub fn set_log_prefix(prefix: core::fmt::Arguments<'_>) {
+    let mut text = LogPrefix::new();
+    let _ = text.write_fmt(prefix);
+    critical_section::with(|cs| LOG_PREFIX.borrow(cs).set(text));
+}
+
+/// Counts `lines` more lost lines.
+fn count_lost(lines: u32) {
+    critical_section::with(|cs| {
+        let lost = LOST_LINES.borrow(cs);
+        lost.set(lost.get().saturating_add(lines));
+    });
+}
+
+/// Formats one line and queues it; `false` if the channel is full. Out of
+/// line: its frame holds the line twice, and `log` calls it twice.
+#[inline(never)]
+fn queue_line(level: Level, module: &str, text: core::fmt::Arguments<'_>) -> bool {
+    let mut message = LogMessage::new();
+    let prefix = critical_section::with(|cs| LOG_PREFIX.borrow(cs).get());
+    let _ = write!(message, "[{}] {}: {}", level, module, prefix.as_str());
+    let _ = message.write_fmt(text);
+    message.end_line();
+    LOG_CHANNEL.try_send(message).is_ok()
 }
 
 fn parse_level_filter(token: &str) -> Option<LevelFilter> {
@@ -251,8 +220,9 @@ fn level_allowed(filter: LevelFilter, level: Level) -> bool {
 /// Internal logger implementation that forwards formatted lines to the USB channel.
 ///
 /// This logger formats log records and sends them through the internal channel
-/// to be transmitted over USB. If the channel is full, messages are silently
-/// dropped to maintain non-blocking behavior.
+/// to be transmitted over USB. If the channel is full, the line is counted
+/// instead of formatted, and the next line that gets through is preceded by one
+/// that states how many were lost.
 struct USBLogger;
 
 impl Log for USBLogger {
@@ -280,26 +250,29 @@ impl Log for USBLogger {
                 return;
             }
 
-            let mut message = LogMessage::new();
-            let path = if let Some(p) = record.module_path() {
-                p
-            } else {
-                ""
-            };
-            if message.len + path.len() + 10 >= 255 {
-                return; // Avoid exceeding buffer capacity
+            // Before the formatting: with nobody connected the channel stays full.
+            let lost = critical_section::with(|cs| LOST_LINES.borrow(cs).get());
+            if !has_room(LOG_CHANNEL.free_capacity(), lost) {
+                count_lost(1);
+                return;
             }
-            if write!(
-                &mut message,
-                "[{}] {}: {}\r\n",
-                record.level(),
-                path,
-                record.args()
-            )
-            .is_ok()
+            let lost = critical_section::with(|cs| LOST_LINES.borrow(cs).replace(0));
+            // At the level of the line that follows: it has passed the filter.
+            if lost > 0
+                && !queue_line(
+                    record.level(),
+                    module_path!(),
+                    format_args!("{} lines lost", lost),
+                )
             {
-                // Non-blocking send. If the channel is full, the message is dropped.
-                let _ = LOG_CHANNEL.try_send(message);
+                count_lost(lost);
+            }
+            if !queue_line(
+                record.level(),
+                record.module_path().unwrap_or(""),
+                *record.args(),
+            ) {
+                count_lost(1);
             }
         }
     }
@@ -510,6 +483,7 @@ async fn usb_tx_task(mut sender: UsbSender<'static, Driver<'static, USB>>) {
                 }
             }
             if problem {
+                count_lost(1);
                 break;
             }
         }
