@@ -53,12 +53,12 @@ impl LogMessage {
         self.len = end;
     }
 
-    /// Number of 64-byte USB packets required to send this message.
+    /// Number of USB packets required to send this message.
     ///
-    /// Returns the minimum number of USB packets needed to transmit the
-    /// entire message content.
+    /// The last one is shorter than 64 bytes, empty if need be: a shorter
+    /// packet is what ends a transfer for the host.
     pub fn packet_count(&self) -> usize {
-        self.len / PACKET_SIZE + if self.len % PACKET_SIZE == 0 { 0 } else { 1 }
+        self.len / PACKET_SIZE + 1
     }
 
     /// Slice for a specific packet index (0-based) containing that chunk.
@@ -78,6 +78,13 @@ impl Write for LogMessage {
         self.push_str(s);
         Ok(())
     }
+}
+
+/// Whether a line may be formatted and queued now, with `free` slots in the
+/// queue. The number of lost lines takes a slot of its own, and never the last
+/// one: it would push out the line that follows it, again and again.
+pub(crate) fn has_room(free: usize, lost: u32) -> bool {
+    free > usize::from(lost > 0)
 }
 
 /// Capacity (in bytes) of the log prefix.
@@ -161,6 +168,43 @@ mod tests {
             let cut = text(&line(&"x".repeat(len)));
             assert_eq!(cut, format!("{}...\r\n", "x".repeat(379)));
         }
+    }
+
+    #[test]
+    fn the_last_packet_is_a_short_one() {
+        for len in [0, 61, 62, 63, 126, 382, 1000] {
+            let message = line(&"x".repeat(len));
+            let last = message.packet_count() - 1;
+            assert!(message.as_packet_bytes(last).len() < PACKET_SIZE, "{len}");
+            assert!((0..last).all(|i| message.as_packet_bytes(i).len() == PACKET_SIZE));
+        }
+    }
+
+    /// A full queue that frees one slot between two lines: every notice is
+    /// followed by a line, and every line is queued or counted.
+    #[test]
+    fn a_notice_never_takes_the_last_slot() {
+        let (mut free, mut lost, mut stated, mut lines, mut notices) = (0, 0, 0, 0, 0);
+        for _ in 0..100 {
+            if has_room(free, lost) {
+                if lost > 0 {
+                    free -= 1;
+                    notices += 1;
+                    stated += core::mem::take(&mut lost);
+                }
+                free -= 1;
+                lines += 1;
+            } else {
+                lost += 1;
+            }
+            free += 1;
+        }
+        assert_eq!(lines + stated + lost, 100);
+        assert!(
+            lines >= notices && lines >= 33,
+            "{lines} lines, {notices} notices"
+        );
+        assert!(has_room(1, 0) && !has_room(0, 0));
     }
 
     #[test]

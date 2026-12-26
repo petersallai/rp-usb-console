@@ -85,7 +85,7 @@ use log::{Level, LevelFilter, Log, Metadata, Record};
 use rp2040_hal::rom_data::reset_to_usb_boot;
 
 mod line;
-use line::LogPrefix;
+use line::{has_room, LogPrefix};
 pub use line::{LogMessage, LOG_PREFIX_CAPACITY};
 
 bind_interrupts!(struct Irqs {
@@ -251,7 +251,8 @@ impl Log for USBLogger {
             }
 
             // Before the formatting: with nobody connected the channel stays full.
-            if LOG_CHANNEL.is_full() {
+            let lost = critical_section::with(|cs| LOST_LINES.borrow(cs).get());
+            if !has_room(LOG_CHANNEL.free_capacity(), lost) {
                 count_lost(1);
                 return;
             }
@@ -481,6 +482,7 @@ async fn usb_tx_task(mut sender: UsbSender<'static, Driver<'static, USB>>) {
                 }
             }
             if problem {
+                count_lost(1);
                 break;
             }
         }
